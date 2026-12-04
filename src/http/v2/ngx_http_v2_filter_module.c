@@ -11,6 +11,7 @@
 #include <ngx_http.h>
 #include <nginx.h>
 #include <ngx_http_v2_module.h>
+#include <ngx_http_v2_pq.h>
 
 
 /*
@@ -1246,6 +1247,8 @@ ngx_http_v2_send_chain(ngx_connection_t *fc, ngx_chain_t *in, off_t limit)
 
             stream->send_window -= frame_size;
             stream->queued++;
+
+            ngx_http_v2_pq_data_queued(h2c, stream, frame_size);
         }
 
         if (in == NULL) {
@@ -1639,6 +1642,8 @@ done:
 
     ngx_http_v2_handle_frame(stream, frame);
 
+    ngx_http_v2_pq_data_sent(h2c, stream, frame->length);
+
     ngx_http_v2_handle_stream(h2c, stream);
 
     return NGX_OK;
@@ -1679,6 +1684,10 @@ ngx_http_v2_handle_stream(ngx_http_v2_connection_t *h2c,
     ngx_connection_t  *fc;
 
     if (stream->waiting || stream->blocked) {
+        return;
+    }
+
+    if (!ngx_http_v2_pq_runnable(h2c, stream)) {
         return;
     }
 

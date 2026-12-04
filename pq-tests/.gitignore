@@ -1,0 +1,7 @@
+build/
+e2e/run/
+e2e/manual/
+e2e/flood-run/
+e2e/flood-run2/
+e2e/smoke-run.log
+e2e/smoke-run2.log

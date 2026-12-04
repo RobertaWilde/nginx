@@ -9,6 +9,7 @@
 #include <ngx_core.h>
 #include <ngx_http.h>
 #include <ngx_http_v2_module.h>
+#include <ngx_http_v2_pq.h>
 
 
 /* errors */
@@ -267,6 +268,11 @@ ngx_http_v2_init(ngx_event_t *rev)
     h2c->streams_index = ngx_pcalloc(c->pool, ngx_http_v2_index_size(h2scf)
                                               * sizeof(ngx_http_v2_node_t *));
     if (h2c->streams_index == NULL) {
+        ngx_http_close_connection(c);
+        return;
+    }
+
+    if (ngx_http_v2_pq_init(h2c) != NGX_OK) {
         ngx_http_close_connection(c);
         return;
     }
@@ -594,6 +600,10 @@ ngx_http_v2_send_output_queue(ngx_http_v2_connection_t *h2c)
     }
 
     h2c->last_out = frame;
+
+    /* Reconcile quota demand/grants and preempt/resume streams after a
+     * drain; this is the natural scheduling opportunity for the table. */
+    ngx_http_v2_pq_schedule(h2c, 0);
 
     if (!wev->ready) {
         ngx_add_timer(wev, clcf->send_timeout);
@@ -2120,6 +2130,7 @@ ngx_http_v2_state_priority_update(ngx_http_v2_connection_t *h2c, u_char *pos,
         stream->priority.client = priority;
         stream->priority_update = 1;
         ngx_http_priority_state_update(&stream->priority);
+        ngx_http_v2_pq_priority(h2c, stream);
     }
 
     return ngx_http_v2_state_complete(h2c, pos, end);
@@ -3893,6 +3904,7 @@ ngx_http_v2_process_priority(ngx_http_request_t *r)
 
     r->stream->priority.client = priority;
     ngx_http_priority_state_update(&r->stream->priority);
+    ngx_http_v2_pq_priority(r->stream->connection, r->stream);
 
     return NGX_OK;
 }
@@ -3977,6 +3989,13 @@ ngx_http_v2_run_request(ngx_http_request_t *r)
     if (ngx_http_v2_process_priority(r) != NGX_OK) {
         goto failed;
     }
+
+    /*
+     * Register the stream in the connection priority-quota table only now
+     * that the Priority header / buffered PRIORITY_UPDATE has been applied,
+     * so the row's initial urgency is the negotiated effective priority.
+     */
+    ngx_http_v2_pq_attach(r->stream->connection, r->stream);
 
     r->http_state = NGX_HTTP_PROCESS_REQUEST_STATE;
 
@@ -4752,6 +4771,8 @@ ngx_http_v2_close_stream(ngx_http_v2_stream_t *stream, ngx_int_t rc)
     }
 
     node->stream = NULL;
+
+    ngx_http_v2_pq_detach(h2c, stream);
 
     ngx_queue_insert_tail(&h2c->closed, &node->reuse);
     h2c->closed_nodes++;

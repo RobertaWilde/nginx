@@ -66,6 +66,8 @@ typedef struct {
     ngx_uint_t                       concurrent_streams;
     size_t                           preread_size;
     ngx_uint_t                       streams_index_mask;
+    size_t                           pq_quota;       /* connection quota bytes, 0 disables */
+    ngx_flag_t                       pq_preempt;     /* enforce preemption/gating */
 } ngx_http_v2_srv_conf_t;
 
 
@@ -167,6 +169,9 @@ struct ngx_http_v2_connection_s {
     unsigned                         table_update:1;
     unsigned                         blocked:1;
     unsigned                         goaway:1;
+
+    /* ngx_http_v2_pq_ctx_t *, connection-stream-priority-quota table */
+    void                            *pq;
 };
 
 
@@ -208,6 +213,9 @@ struct ngx_http_v2_stream_s {
     ngx_array_t                     *priorities;
 
     ngx_http_priority_state_t        priority;
+
+    /* number of times this stream was selected as a preemption victim */
+    ngx_uint_t                       pq_preempts;
 
     ngx_pool_t                      *pool;
 

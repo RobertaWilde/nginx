@@ -15,6 +15,8 @@ static ngx_int_t ngx_http_v2_add_variables(ngx_conf_t *cf);
 
 static ngx_int_t ngx_http_v2_variable(ngx_http_request_t *r,
     ngx_http_variable_value_t *v, uintptr_t data);
+static ngx_int_t ngx_http_v2_pq_preempted_variable(ngx_http_request_t *r,
+    ngx_http_variable_value_t *v, uintptr_t data);
 
 static ngx_int_t ngx_http_v2_module_init(ngx_cycle_t *cycle);
 
@@ -99,6 +101,20 @@ static ngx_command_t  ngx_http_v2_commands[] = {
       ngx_conf_set_num_slot,
       NGX_HTTP_SRV_CONF_OFFSET,
       offsetof(ngx_http_v2_srv_conf_t, concurrent_streams),
+      NULL },
+
+    { ngx_string("http2_priority_quota"),
+      NGX_HTTP_MAIN_CONF|NGX_HTTP_SRV_CONF|NGX_CONF_TAKE1,
+      ngx_conf_set_size_slot,
+      NGX_HTTP_SRV_CONF_OFFSET,
+      offsetof(ngx_http_v2_srv_conf_t, pq_quota),
+      NULL },
+
+    { ngx_string("http2_priority_preempt"),
+      NGX_HTTP_MAIN_CONF|NGX_HTTP_SRV_CONF|NGX_CONF_FLAG,
+      ngx_conf_set_flag_slot,
+      NGX_HTTP_SRV_CONF_OFFSET,
+      offsetof(ngx_http_v2_srv_conf_t, pq_preempt),
       NULL },
 
     { ngx_string("http2_max_concurrent_pushes"),
@@ -218,6 +234,9 @@ static ngx_http_variable_t  ngx_http_v2_vars[] = {
     { ngx_string("http2"), NULL,
       ngx_http_v2_variable, 0, 0, 0 },
 
+    { ngx_string("http2_pq_preempted"), NULL,
+      ngx_http_v2_pq_preempted_variable, 0, 0, 0 },
+
       ngx_http_null_variable
 };
 
@@ -270,6 +289,32 @@ ngx_http_v2_variable(ngx_http_request_t *r,
     }
 
     *v = ngx_http_variable_null_value;
+
+    return NGX_OK;
+}
+
+
+static ngx_int_t
+ngx_http_v2_pq_preempted_variable(ngx_http_request_t *r,
+    ngx_http_variable_value_t *v, uintptr_t data)
+{
+    (void) data;
+
+    if (r->stream != NULL && r->stream->pq_preempts > 0) {
+        v->len = 1;
+        v->valid = 1;
+        v->no_cacheable = 0;
+        v->not_found = 0;
+        v->data = (u_char *) "1";
+
+        return NGX_OK;
+    }
+
+    v->len = 1;
+    v->valid = 1;
+    v->no_cacheable = 0;
+    v->not_found = 0;
+    v->data = (u_char *) "0";
 
     return NGX_OK;
 }
@@ -329,6 +374,10 @@ ngx_http_v2_create_srv_conf(ngx_conf_t *cf)
 
     h2scf->streams_index_mask = NGX_CONF_UNSET_UINT;
 
+    h2scf->pq_quota = NGX_CONF_UNSET_SIZE;
+
+    h2scf->pq_preempt = NGX_CONF_UNSET;
+
     return h2scf;
 }
 
@@ -350,6 +399,11 @@ ngx_http_v2_merge_srv_conf(ngx_conf_t *cf, void *parent, void *child)
 
     ngx_conf_merge_uint_value(conf->streams_index_mask,
                               prev->streams_index_mask, 32 - 1);
+
+    ngx_conf_merge_size_value(conf->pq_quota, prev->pq_quota,
+                              1024 * 1024);
+
+    ngx_conf_merge_value(conf->pq_preempt, prev->pq_preempt, 1);
 
     return NGX_CONF_OK;
 }
