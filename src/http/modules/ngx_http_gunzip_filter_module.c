@@ -12,10 +12,14 @@
 
 #include <zlib.h>
 
+#include "ngx_http_gunzip_budget_core.h"
+
 
 typedef struct {
     ngx_flag_t           enable;
     ngx_bufs_t           bufs;
+    ngx_int_t            max_ratio;
+    size_t               max_size;
 } ngx_http_gunzip_conf_t;
 
 
@@ -38,6 +42,8 @@ typedef struct {
 
     z_stream             zstream;
     ngx_http_request_t  *request;
+
+    ngx_http_gunzip_budget_t  budget;
 } ngx_http_gunzip_ctx_t;
 
 
@@ -55,11 +61,32 @@ static ngx_int_t ngx_http_gunzip_filter_inflate_end(ngx_http_request_t *r,
 static void *ngx_http_gunzip_filter_alloc(void *opaque, u_int items,
     u_int size);
 static void ngx_http_gunzip_filter_free(void *opaque, void *address);
+static void ngx_http_gunzip_log_limit(ngx_http_request_t *r,
+    ngx_http_gunzip_ctx_t *ctx);
 
+static ngx_int_t ngx_http_gunzip_add_variables(ngx_conf_t *cf);
 static ngx_int_t ngx_http_gunzip_filter_init(ngx_conf_t *cf);
 static void *ngx_http_gunzip_create_conf(ngx_conf_t *cf);
 static char *ngx_http_gunzip_merge_conf(ngx_conf_t *cf,
     void *parent, void *child);
+static ngx_int_t ngx_http_gunzip_variable(ngx_http_request_t *r,
+    ngx_http_variable_value_t *v, uintptr_t data);
+
+
+#define NGX_HTTP_GUNZIP_VAR_COMPRESSED   0
+#define NGX_HTTP_GUNZIP_VAR_DECOMPRESSED 1
+#define NGX_HTTP_GUNZIP_VAR_BUDGET       2
+#define NGX_HTTP_GUNZIP_VAR_LIMIT        3
+
+
+static ngx_str_t  ngx_http_gunzip_compressed =
+    ngx_string("gunzip_compressed_bytes");
+static ngx_str_t  ngx_http_gunzip_decompressed =
+    ngx_string("gunzip_decompressed_bytes");
+static ngx_str_t  ngx_http_gunzip_budget =
+    ngx_string("gunzip_budget_bytes");
+static ngx_str_t  ngx_http_gunzip_limit =
+    ngx_string("gunzip_limit_exceeded");
 
 
 static ngx_command_t  ngx_http_gunzip_filter_commands[] = {
@@ -78,12 +105,26 @@ static ngx_command_t  ngx_http_gunzip_filter_commands[] = {
       offsetof(ngx_http_gunzip_conf_t, bufs),
       NULL },
 
+    { ngx_string("gunzip_max_ratio"),
+      NGX_HTTP_MAIN_CONF|NGX_HTTP_SRV_CONF|NGX_HTTP_LOC_CONF|NGX_CONF_TAKE1,
+      ngx_conf_set_num_slot,
+      NGX_HTTP_LOC_CONF_OFFSET,
+      offsetof(ngx_http_gunzip_conf_t, max_ratio),
+      NULL },
+
+    { ngx_string("gunzip_max_size"),
+      NGX_HTTP_MAIN_CONF|NGX_HTTP_SRV_CONF|NGX_HTTP_LOC_CONF|NGX_CONF_TAKE1,
+      ngx_conf_set_size_slot,
+      NGX_HTTP_LOC_CONF_OFFSET,
+      offsetof(ngx_http_gunzip_conf_t, max_size),
+      NULL },
+
       ngx_null_command
 };
 
 
 static ngx_http_module_t  ngx_http_gunzip_filter_module_ctx = {
-    NULL,                                  /* preconfiguration */
+    ngx_http_gunzip_add_variables,         /* preconfiguration */
     ngx_http_gunzip_filter_init,           /* postconfiguration */
 
     NULL,                                  /* create main configuration */
@@ -158,6 +199,10 @@ ngx_http_gunzip_header_filter(ngx_http_request_t *r)
 
     ctx->request = r;
 
+    ngx_http_gunzip_budget_init(&ctx->budget, r,
+                                (uint64_t) conf->max_ratio,
+                                (uint64_t) conf->max_size);
+
     r->filter_need_in_memory = 1;
 
     r->headers_out.content_encoding->hash = 0;
@@ -181,7 +226,15 @@ ngx_http_gunzip_body_filter(ngx_http_request_t *r, ngx_chain_t *in)
 
     ctx = ngx_http_get_module_ctx(r, ngx_http_gunzip_filter_module);
 
-    if (ctx == NULL || ctx->done) {
+    if (ctx == NULL) {
+        return ngx_http_next_body_filter(r, in);
+    }
+
+    if (ctx->budget.exceeded) {
+        return NGX_ERROR;
+    }
+
+    if (ctx->done) {
         return ngx_http_next_body_filter(r, in);
     }
 
@@ -237,6 +290,9 @@ ngx_http_gunzip_body_filter(ngx_http_request_t *r, ngx_chain_t *in)
                 continue;
             }
 
+            if (rc == NGX_ERROR) {
+                goto failed;
+            }
 
             /* ... there are buffers to write zlib output */
 
@@ -355,6 +411,14 @@ ngx_http_gunzip_filter_add_data(ngx_http_request_t *r,
     ctx->zstream.next_in = ctx->in_buf->pos;
     ctx->zstream.avail_in = ctx->in_buf->last - ctx->in_buf->pos;
 
+    if (ngx_http_gunzip_budget_account(&ctx->budget,
+                                      ctx->zstream.avail_in, 0)
+        != NGX_HTTP_GUNZIP_BUDGET_OK)
+    {
+        ngx_http_gunzip_log_limit(r, ctx);
+        return NGX_ERROR;
+    }
+
     ngx_log_debug3(NGX_LOG_DEBUG_HTTP, r->connection->log, 0,
                    "gunzip in_buf:%p ni:%p ai:%ud",
                    ctx->in_buf,
@@ -426,6 +490,8 @@ ngx_http_gunzip_filter_inflate(ngx_http_request_t *r,
     ngx_http_gunzip_ctx_t *ctx)
 {
     int           rc;
+    uint64_t      decompressed_delta;
+    u_char       *out;
     ngx_buf_t    *b;
     ngx_chain_t  *cl;
 
@@ -435,7 +501,18 @@ ngx_http_gunzip_filter_inflate(ngx_http_request_t *r,
                    ctx->zstream.avail_in, ctx->zstream.avail_out,
                    ctx->flush, ctx->redo);
 
+    out = ctx->zstream.next_out;
+
     rc = inflate(&ctx->zstream, ctx->flush);
+
+    decompressed_delta = (uint64_t) (ctx->zstream.next_out - out);
+
+    if (ngx_http_gunzip_budget_account(&ctx->budget, 0, decompressed_delta)
+        != NGX_HTTP_GUNZIP_BUDGET_OK)
+    {
+        ngx_http_gunzip_log_limit(r, ctx);
+        return NGX_ERROR;
+    }
 
     if (rc != Z_OK && rc != Z_STREAM_END && rc != Z_BUF_ERROR) {
         ngx_log_error(NGX_LOG_ERR, r->connection->log, 0,
@@ -647,6 +724,115 @@ ngx_http_gunzip_filter_free(void *opaque, void *address)
 }
 
 
+static void
+ngx_http_gunzip_log_limit(ngx_http_request_t *r,
+    ngx_http_gunzip_ctx_t *ctx)
+{
+    ngx_http_gunzip_budget_t  *budget;
+
+    budget = &ctx->budget;
+
+    ngx_log_error(NGX_LOG_CRIT, r->connection->log, 0,
+                  "gunzip limit exceeded: request:%p decompressed:%uL "
+                  "compressed:%uL budget:%uL max_ratio:%uL max_size:%uL",
+                  budget->request, budget->decompressed, budget->compressed,
+                  budget->budget, budget->max_ratio, budget->max_size);
+}
+
+
+static ngx_int_t
+ngx_http_gunzip_add_variables(ngx_conf_t *cf)
+{
+    ngx_http_variable_t  *var;
+
+    var = ngx_http_add_variable(cf, &ngx_http_gunzip_compressed,
+                                NGX_HTTP_VAR_NOHASH);
+    if (var == NULL) {
+        return NGX_ERROR;
+    }
+
+    var->get_handler = ngx_http_gunzip_variable;
+    var->data = NGX_HTTP_GUNZIP_VAR_COMPRESSED;
+
+    var = ngx_http_add_variable(cf, &ngx_http_gunzip_decompressed,
+                                NGX_HTTP_VAR_NOHASH);
+    if (var == NULL) {
+        return NGX_ERROR;
+    }
+
+    var->get_handler = ngx_http_gunzip_variable;
+    var->data = NGX_HTTP_GUNZIP_VAR_DECOMPRESSED;
+
+    var = ngx_http_add_variable(cf, &ngx_http_gunzip_budget,
+                                NGX_HTTP_VAR_NOHASH);
+    if (var == NULL) {
+        return NGX_ERROR;
+    }
+
+    var->get_handler = ngx_http_gunzip_variable;
+    var->data = NGX_HTTP_GUNZIP_VAR_BUDGET;
+
+    var = ngx_http_add_variable(cf, &ngx_http_gunzip_limit,
+                                NGX_HTTP_VAR_NOHASH);
+    if (var == NULL) {
+        return NGX_ERROR;
+    }
+
+    var->get_handler = ngx_http_gunzip_variable;
+    var->data = NGX_HTTP_GUNZIP_VAR_LIMIT;
+
+    return NGX_OK;
+}
+
+
+static ngx_int_t
+ngx_http_gunzip_variable(ngx_http_request_t *r,
+    ngx_http_variable_value_t *v, uintptr_t data)
+{
+    uint64_t                    value;
+    u_char                     *p;
+    ngx_http_gunzip_ctx_t      *ctx;
+    ngx_http_gunzip_budget_t   *budget;
+
+    ctx = ngx_http_get_module_ctx(r, ngx_http_gunzip_filter_module);
+
+    if (ctx == NULL) {
+        value = 0;
+
+    } else {
+        budget = &ctx->budget;
+
+        switch (data) {
+        case NGX_HTTP_GUNZIP_VAR_COMPRESSED:
+            value = budget->compressed;
+            break;
+        case NGX_HTTP_GUNZIP_VAR_DECOMPRESSED:
+            value = budget->decompressed;
+            break;
+        case NGX_HTTP_GUNZIP_VAR_BUDGET:
+            value = budget->budget;
+            break;
+        default:
+            value = budget->exceeded ? 1 : 0;
+            break;
+        }
+    }
+
+    p = ngx_pnalloc(r->pool, NGX_INT64_LEN);
+    if (p == NULL) {
+        return NGX_ERROR;
+    }
+
+    v->data = p;
+    v->len = ngx_sprintf(p, "%uL", value) - p;
+    v->valid = 1;
+    v->no_cacheable = 0;
+    v->not_found = 0;
+
+    return NGX_OK;
+}
+
+
 static void *
 ngx_http_gunzip_create_conf(ngx_conf_t *cf)
 {
@@ -664,6 +850,8 @@ ngx_http_gunzip_create_conf(ngx_conf_t *cf)
      */
 
     conf->enable = NGX_CONF_UNSET;
+    conf->max_ratio = NGX_CONF_UNSET;
+    conf->max_size = NGX_CONF_UNSET_SIZE;
 
     return conf;
 }
@@ -676,9 +864,18 @@ ngx_http_gunzip_merge_conf(ngx_conf_t *cf, void *parent, void *child)
     ngx_http_gunzip_conf_t *conf = child;
 
     ngx_conf_merge_value(conf->enable, prev->enable, 0);
+    ngx_conf_merge_value(conf->max_ratio, prev->max_ratio, 1000);
+    ngx_conf_merge_size_value(conf->max_size, prev->max_size, 0);
 
     ngx_conf_merge_bufs_value(conf->bufs, prev->bufs,
                               (128 * 1024) / ngx_pagesize, ngx_pagesize);
+
+    if (conf->max_ratio < 0) {
+        ngx_conf_log_error(NGX_LOG_EMERG, cf, 0,
+                           "invalid gunzip_max_ratio value \"%i\"",
+                           conf->max_ratio);
+        return NGX_CONF_ERROR;
+    }
 
     return NGX_CONF_OK;
 }
