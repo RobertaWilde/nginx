@@ -450,9 +450,11 @@ if [ $HTTP = YES ]; then
         ngx_module_name=ngx_http_v2_module
         ngx_module_incs=src/http/v2
         ngx_module_deps="src/http/v2/ngx_http_v2.h \
-                         src/http/v2/ngx_http_v2_module.h"
+                         src/http/v2/ngx_http_v2_module.h \
+                         src/http/v2/ngx_http_v2_hpack_core.h"
         ngx_module_srcs="src/http/v2/ngx_http_v2.c \
                          src/http/v2/ngx_http_v2_table.c \
+                         src/http/v2/ngx_http_v2_hpack_core.c \
                          src/http/v2/ngx_http_v2_encode.c \
                          src/http/v2/ngx_http_v2_module.c"
         ngx_module_libs=

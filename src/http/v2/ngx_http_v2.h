@@ -12,6 +12,8 @@
 #include <ngx_core.h>
 #include <ngx_http.h>
 
+#include "ngx_http_v2_hpack_core.h"
+
 
 #define NGX_HTTP_V2_ALPN_PROTO           "\x02h2"
 
@@ -107,17 +109,7 @@ typedef struct {
 
 
 typedef struct {
-    ngx_http_v2_header_t           **entries;
-
-    ngx_uint_t                       added;
-    ngx_uint_t                       deleted;
-    ngx_uint_t                       reused;
-    ngx_uint_t                       allocated;
-
-    size_t                           size;
-    size_t                           free;
-    u_char                          *storage;
-    u_char                          *pos;
+    ngx_http_v2_hpack_table_t        table;
 } ngx_http_v2_hpack_t;
 
 
