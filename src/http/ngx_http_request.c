@@ -8,6 +8,7 @@
 #include <ngx_config.h>
 #include <ngx_core.h>
 #include <ngx_http.h>
+#include "ngx_http_req_boundary_core.h"
 
 
 static void ngx_http_wait_request_handler(ngx_event_t *ev);
@@ -17,6 +18,8 @@ static void ngx_http_process_request_headers(ngx_event_t *rev);
 static ssize_t ngx_http_read_request_header(ngx_http_request_t *r);
 static ngx_int_t ngx_http_alloc_large_header_buffer(ngx_http_request_t *r,
     ngx_uint_t request_line);
+static ngx_int_t ngx_http_set_boundary_reason(ngx_http_request_t *r,
+    ngx_http_req_boundary_reason_t reason);
 
 static ngx_int_t ngx_http_process_header_line(ngx_http_request_t *r,
     ngx_table_elt_t *h, ngx_uint_t offset);
@@ -1857,6 +1860,23 @@ ngx_http_process_unique_header_line(ngx_http_request_t *r, ngx_table_elt_t *h,
                   "previous value: \"%V: %V\"",
                   &h->key, &h->value, &(*ph)->key, &(*ph)->value);
 
+    if (h->key.len == sizeof("Content-Length") - 1
+        && ngx_strncasecmp(h->key.data,
+                           (u_char *) "Content-Length",
+                           sizeof("Content-Length") - 1) == 0)
+    {
+        (void) ngx_http_set_boundary_reason(r,
+            NGX_HTTP_REQ_BOUNDARY_DUPLICATE_CONTENT_LENGTH);
+
+    } else if (h->key.len == sizeof("Transfer-Encoding") - 1
+               && ngx_strncasecmp(h->key.data,
+                                  (u_char *) "Transfer-Encoding",
+                                  sizeof("Transfer-Encoding") - 1) == 0)
+    {
+        (void) ngx_http_set_boundary_reason(r,
+            NGX_HTTP_REQ_BOUNDARY_DUPLICATE_TRANSFER_ENCODING);
+    }
+
     ngx_http_finalize_request(r, NGX_HTTP_BAD_REQUEST);
 
     return NGX_ERROR;
@@ -2021,6 +2041,121 @@ ngx_http_process_user_agent(ngx_http_request_t *r, ngx_table_elt_t *h,
 
 
 static ngx_int_t
+ngx_http_set_boundary_reason(ngx_http_request_t *r,
+    ngx_http_req_boundary_reason_t reason)
+{
+    ngx_http_connection_t  *hc;
+
+    hc = r->http_connection;
+
+    if (hc != NULL) {
+        hc->boundary_checked = 1;
+        hc->boundary_rejected = 1;
+        hc->boundary_reason = ngx_http_req_boundary_reason_string(reason);
+    }
+
+    return NGX_OK;
+}
+
+
+static ngx_int_t
+ngx_http_validate_request_boundary(ngx_http_request_t *r)
+{
+    ngx_http_connection_t             *hc;
+    ngx_table_elt_t                   *h;
+    ngx_http_req_boundary_field_t      fields[4];
+    ngx_http_req_boundary_framing_t    framing;
+    ngx_http_req_boundary_reason_t     reason;
+    size_t                             n;
+    ngx_int_t                          rc;
+
+    hc = r->http_connection;
+
+    if (hc == NULL) {
+        return NGX_OK;
+    }
+
+    n = 0;
+
+    for (h = r->headers_in.content_length; h && n < 2; h = h->next) {
+        fields[n].name = h->key.data;
+        fields[n].name_len = h->key.len;
+        fields[n].value = h->value.data;
+        fields[n].value_len = h->value.len;
+        n++;
+    }
+
+    for (h = r->headers_in.transfer_encoding; h && n < 4; h = h->next) {
+        fields[n].name = h->key.data;
+        fields[n].name_len = h->key.len;
+        fields[n].value = h->value.data;
+        fields[n].value_len = h->value.len;
+        n++;
+    }
+
+    hc->boundary_checked = 1;
+    hc->boundary_rejected = 0;
+    hc->boundary_reason = NULL;
+
+    if (n == 0) {
+        return NGX_OK;
+    }
+
+    rc = ngx_http_req_boundary_validate_fields(fields, n,
+             r->http_version >= NGX_HTTP_VERSION_11, &framing, &reason);
+
+    if (rc != 0) {
+        goto rejected;
+    }
+
+    switch (framing.body) {
+
+    case NGX_HTTP_REQ_BOUNDARY_BODY_LENGTH:
+        if (r->headers_in.content_length_n < 0
+            || (uint64_t) r->headers_in.content_length_n
+               != framing.content_length)
+        {
+            reason = NGX_HTTP_REQ_BOUNDARY_FRAMING_MISMATCH;
+            goto rejected;
+        }
+        break;
+
+    case NGX_HTTP_REQ_BOUNDARY_BODY_CHUNKED:
+        if (!r->headers_in.chunked) {
+            reason = NGX_HTTP_REQ_BOUNDARY_FRAMING_MISMATCH;
+            goto rejected;
+        }
+        break;
+
+    default:
+        if (r->headers_in.content_length_n != -1
+            || r->headers_in.chunked)
+        {
+            reason = NGX_HTTP_REQ_BOUNDARY_FRAMING_MISMATCH;
+            goto rejected;
+        }
+        break;
+    }
+
+    return NGX_OK;
+
+rejected:
+
+    hc->boundary_rejected = 1;
+    hc->boundary_reason = ngx_http_req_boundary_reason_string(reason);
+
+    ngx_log_error(NGX_LOG_INFO, r->connection->log, 0,
+                  "request boundary rejected: %s",
+                  hc->boundary_reason);
+
+    r->lingering_close = 1;
+    ngx_http_finalize_request(r, NGX_HTTP_BAD_REQUEST);
+
+    return NGX_ERROR;
+}
+
+
+static ngx_int_t
 ngx_http_process_request_header(ngx_http_request_t *r)
 {
     ngx_http_core_srv_conf_t  *cscf;
@@ -2047,6 +2182,8 @@ ngx_http_process_request_header(ngx_http_request_t *r)
         if (r->headers_in.content_length_n == NGX_ERROR) {
             ngx_log_error(NGX_LOG_INFO, r->connection->log, 0,
                           "client sent invalid \"Content-Length\" header");
+            (void) ngx_http_set_boundary_reason(r,
+                NGX_HTTP_REQ_BOUNDARY_BAD_CONTENT_LENGTH);
             ngx_http_finalize_request(r, NGX_HTTP_BAD_REQUEST);
             return NGX_ERROR;
         }
@@ -2057,6 +2194,8 @@ ngx_http_process_request_header(ngx_http_request_t *r)
             ngx_log_error(NGX_LOG_INFO, r->connection->log, 0,
                           "client sent HTTP/1.0 request with "
                           "\"Transfer-Encoding\" header");
+            (void) ngx_http_set_boundary_reason(r,
+                NGX_HTTP_REQ_BOUNDARY_BAD_TRANSFER_ENCODING);
             ngx_http_finalize_request(r, NGX_HTTP_BAD_REQUEST);
             return NGX_ERROR;
         }
@@ -2070,6 +2209,8 @@ ngx_http_process_request_header(ngx_http_request_t *r)
                               "client sent \"Content-Length\" and "
                               "\"Transfer-Encoding\" headers "
                               "at the same time");
+                (void) ngx_http_set_boundary_reason(r,
+                    NGX_HTTP_REQ_BOUNDARY_CONFLICTING_FRAMING);
                 ngx_http_finalize_request(r, NGX_HTTP_BAD_REQUEST);
                 return NGX_ERROR;
             }
@@ -2080,6 +2221,8 @@ ngx_http_process_request_header(ngx_http_request_t *r)
             ngx_log_error(NGX_LOG_INFO, r->connection->log, 0,
                           "client sent unknown \"Transfer-Encoding\": \"%V\"",
                           &r->headers_in.transfer_encoding->value);
+            (void) ngx_http_set_boundary_reason(r,
+                NGX_HTTP_REQ_BOUNDARY_BAD_TRANSFER_ENCODING);
             ngx_http_finalize_request(r, NGX_HTTP_NOT_IMPLEMENTED);
             return NGX_ERROR;
         }
@@ -2094,6 +2237,10 @@ ngx_http_process_request_header(ngx_http_request_t *r)
     }
 
     cscf = ngx_http_get_module_srv_conf(r, ngx_http_core_module);
+
+    if (ngx_http_validate_request_boundary(r) != NGX_OK) {
+        return NGX_ERROR;
+    }
 
     if (r->method == NGX_HTTP_CONNECT) {
         if (r->http_version != NGX_HTTP_VERSION_11 || !cscf->allow_connect) {

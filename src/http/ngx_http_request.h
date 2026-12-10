@@ -339,6 +339,10 @@ typedef struct {
 
     unsigned                          ssl:1;
     unsigned                          proxy_protocol:1;
+    unsigned                          boundary_checked:1;
+    unsigned                          boundary_rejected:1;
+
+    const char                       *boundary_reason;
 } ngx_http_connection_t;
 
 

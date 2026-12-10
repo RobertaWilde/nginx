@@ -84,7 +84,8 @@ if [ $HTTP = YES ]; then
         ngx_module_name="ngx_http_module \
                          ngx_http_core_module \
                          ngx_http_log_module \
-                         ngx_http_upstream_module"
+                         ngx_http_upstream_module \
+                         ngx_http_req_boundary_module"
         ngx_module_incs="src/http src/http/modules"
         ngx_module_deps="src/http/ngx_http.h \
                          src/http/ngx_http_request.h \
@@ -100,6 +101,8 @@ if [ $HTTP = YES ]; then
                          src/http/ngx_http_special_response.c \
                          src/http/ngx_http_request.c \
                          src/http/ngx_http_parse.c \
+                         src/http/ngx_http_req_boundary_core.c \
+                         src/http/modules/ngx_http_req_boundary_module.c \
                          src/http/modules/ngx_http_log_module.c \
                          src/http/ngx_http_request_body.c \
                          src/http/ngx_http_variables.c \
