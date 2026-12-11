@@ -14,6 +14,13 @@ unicode2nginx		by Maxim Dounin
 	Two generated full maps for windows-1251 and koi8-r.
 
 
+cert-rotation		by Codex
+
+	Reference controller and executable multi-layer TLS lab for
+	trust-first certificate rotation, rollback, concurrency, and
+	handshake overhead checks. See cert-rotation/README.md.
+
+
 vim			by Evan Miller
 
 	Syntax highlighting of nginx configuration for vim, to be
